@@ -1,0 +1,10 @@
+name: PMW3610 recovery tests
+
+on: [push, pull_request, workflow_dispatch]
+
+jobs:
+  recovery:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 drivers/pmw3610/tests/test_recovery.py
