@@ -37,10 +37,13 @@ struct pixart_data {
     // motion interrupt isr
     struct gpio_callback irq_gpio_cb;
     // the work structure holding the trigger job
-    struct k_work trigger_work;
+    struct k_work_delayable trigger_work;
+    struct k_spinlock report_lock;
+    int64_t next_report_at;
 
     // the work structure for delayable init steps
     struct k_work_delayable init_work;
+    struct k_work_delayable health_work;
     int async_init_step;
 
     //

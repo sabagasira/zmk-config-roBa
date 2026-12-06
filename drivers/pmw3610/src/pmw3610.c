@@ -46,7 +46,7 @@ enum pmw3610_init_step {
 // - Since MCU is not involved in the sensor init process, i is allowed to do other tasks.
 //   Thus, k_sleep or delayed schedule can be used.
 static const int32_t async_init_delay[ASYNC_INIT_STEP_COUNT] = {
-    [ASYNC_INIT_STEP_POWER_UP] = 10, // test shows > 5ms needed
+    [ASYNC_INIT_STEP_POWER_UP] = CONFIG_PMW3610_INIT_POWER_UP_DELAY_MS,
     [ASYNC_INIT_STEP_CLEAR_OB1] =
         200,                          // 150 us required, test shows too short,
                                       // also power-up reset is added in this step, thus using 50 ms
@@ -61,6 +61,7 @@ static int pmw3610_async_init_power_up(const struct device *dev);
 static int pmw3610_async_init_clear_ob1(const struct device *dev);
 static int pmw3610_async_init_check_ob1(const struct device *dev);
 static int pmw3610_async_init_configure(const struct device *dev);
+static int set_interrupt(const struct device *dev, bool en);
 
 static int (*const async_init_fn[ASYNC_INIT_STEP_COUNT])(const struct device *dev) = {
     [ASYNC_INIT_STEP_POWER_UP] = pmw3610_async_init_power_up,
@@ -112,6 +113,7 @@ static int reg_read(const struct device *dev, uint8_t reg, uint8_t *buf) {
     err = spi_write_dt(&config->bus, &tx);
     if (err) {
         LOG_ERR("Reg read failed on SPI write");
+        spi_cs_ctrl(dev, false);
         return err;
     }
 
@@ -130,6 +132,7 @@ static int reg_read(const struct device *dev, uint8_t reg, uint8_t *buf) {
     err = spi_read_dt(&config->bus, &rx);
     if (err) {
         LOG_ERR("Reg read failed on SPI read");
+        spi_cs_ctrl(dev, false);
         return err;
     }
 
@@ -163,6 +166,7 @@ static int _reg_write(const struct device *dev, uint8_t reg, uint8_t val) {
     err = spi_write_dt(&config->bus, &tx);
     if (err) {
         LOG_ERR("Reg write failed on SPI write");
+        spi_cs_ctrl(dev, false);
         return err;
     }
 
@@ -174,6 +178,13 @@ static int _reg_write(const struct device *dev, uint8_t reg, uint8_t val) {
     }
 
     k_busy_wait(T_SWX);
+
+    /* All clock-enable paths, including initialization and CPI changes, need
+     * this delay. Keeping it here also covers configuration readback.
+     */
+    if (reg == PMW3610_REG_SPI_CLK_ON_REQ && val == PMW3610_SPI_CLOCK_CMD_ENABLE) {
+        k_busy_wait(T_CLOCK_ON_DELAY_US);
+    }
 
     return 0;
 }
@@ -222,6 +233,7 @@ static int motion_burst_read(const struct device *dev, uint8_t *buf, size_t burs
     err = spi_write_dt(&config->bus, &tx);
     if (err) {
         LOG_ERR("Motion burst failed on SPI write");
+        spi_cs_ctrl(dev, false);
         return err;
     }
 
@@ -236,6 +248,7 @@ static int motion_burst_read(const struct device *dev, uint8_t *buf, size_t burs
     err = spi_read_dt(&config->bus, &rx);
     if (err) {
         LOG_ERR("Motion burst failed on SPI read");
+        spi_cs_ctrl(dev, false);
         return err;
     }
 
@@ -347,7 +360,6 @@ static int check_sensor_configuration(const struct device *dev) {
     uint8_t value = 0;
     int err = _reg_write(dev, PMW3610_REG_SPI_CLK_ON_REQ, PMW3610_SPI_CLOCK_CMD_ENABLE);
     if (!err) {
-        k_busy_wait(300);
         err = _reg_write(dev, PMW3610_REG_SPI_PAGE0, 0xFF);
     }
     if (!err) {
@@ -374,11 +386,15 @@ static void recover_sensor(const struct device *dev) {
     struct pixart_data *data = dev->data;
 
     data->ready = false;
+    set_interrupt(dev, false);
     data->curr_cpi = 0;
     data->scroll_delta_x = 0;
     data->scroll_delta_y = 0;
     data->ball_action_delta_x = 0;
     data->ball_action_delta_y = 0;
+    k_spinlock_key_t key = k_spin_lock(&data->report_lock);
+    data->next_report_at = 0;
+    k_spin_unlock(&data->report_lock, key);
     data->sw_smart_flag = false;
 #ifdef CONFIG_PMW3610_POLLING_RATE_125_SW
     data->last_poll_time = 0;
@@ -470,21 +486,32 @@ static int set_downshift_time(const struct device *dev, uint8_t reg_addr, uint32
     return err;
 }
 
-static void set_interrupt(const struct device *dev, const bool en) {
+static int set_interrupt(const struct device *dev, bool en) {
     const struct pixart_config *config = dev->config;
     int ret = gpio_pin_interrupt_configure_dt(&config->irq_gpio,
                                               en ? GPIO_INT_LEVEL_ACTIVE : GPIO_INT_DISABLE);
     if (ret < 0) {
         LOG_ERR("can't set interrupt");
     }
+    return ret;
 }
 
 static int pmw3610_async_init_power_up(const struct device *dev) {
     LOG_INF("async_init_power_up");
 
     /* Reset spi port */
-    spi_cs_ctrl(dev, false);
-    spi_cs_ctrl(dev, true);
+    int err = spi_cs_ctrl(dev, false);
+    if (err) {
+        return err;
+    }
+
+    /* A failed paged access can leave page 1 selected. Reset must target the
+     * power-up register on page 0, including when initialization is retried.
+     */
+    err = _reg_write(dev, PMW3610_REG_SPI_PAGE0, 0x00);
+    if (err) {
+        return err;
+    }
 
     /* not required in datashet, but added any way to have a clear state */
     return reg_write(dev, PMW3610_REG_POWER_UP_RESET, PMW3610_POWERUP_CMD_RESET);
@@ -577,7 +604,19 @@ static int pmw3610_async_init_configure(const struct device *dev) {
         return err;
     }
 
-    return 0;
+    /* SPI transfer success is not an acknowledgement from the sensor. Verify
+     * the written configuration before declaring initialization complete.
+     */
+    uint8_t performance;
+    err = reg_read(dev, PMW3610_REG_PERFORMANCE, &performance);
+    if (err) {
+        return err;
+    }
+    if (performance != PMW3610_PERFORMANCE_VALUE) {
+        LOG_WRN("Performance setting did not latch (0x%02x); retrying", performance);
+        return -EINVAL;
+    }
+    return check_sensor_configuration(dev);
 }
 
 // checked and keep
@@ -589,21 +628,25 @@ static void pmw3610_async_init(struct k_work *work) {
     LOG_INF("PMW3610 async init step %d", data->async_init_step);
 
     data->err = async_init_fn[data->async_init_step](dev);
-    if (data->err) {
-        LOG_ERR("PMW3610 initialization failed");
-        /* The sensor may still be disconnected. Retry without enabling IRQs. */
-        data->async_init_step = ASYNC_INIT_STEP_POWER_UP;
-        k_work_reschedule(&data->init_work, K_MSEC(1000));
-    } else {
+    if (!data->err) {
         data->async_init_step++;
 
         if (data->async_init_step == ASYNC_INIT_STEP_COUNT) {
             data->ready = true; // sensor is ready to work
-            LOG_INF("PMW3610 initialized");
-            set_interrupt(dev, true);
+            data->err = set_interrupt(dev, true);
+            if (!data->err) {
+                LOG_INF("PMW3610 initialized");
+            }
         } else {
             k_work_schedule(&data->init_work, K_MSEC(async_init_delay[data->async_init_step]));
         }
+    }
+    if (data->err) {
+        LOG_ERR("PMW3610 initialization failed (%d); retrying", data->err);
+        data->ready = false;
+        set_interrupt(dev, false);
+        data->async_init_step = ASYNC_INIT_STEP_POWER_UP;
+        k_work_reschedule(&data->init_work, K_MSEC(1000));
     }
 }
 
@@ -856,6 +899,18 @@ static int pmw3610_report_data(const struct device *dev) {
     return err;
 }
 
+/* A pending read keeps its original deadline: frequent IRQs/health checks must
+ * not postpone it. Movement remains in the sensor until the delayed read.
+ */
+static int schedule_motion_read(const struct device *dev) {
+    struct pixart_data *data = dev->data;
+    /* The IRQ callback can preempt the work thread on this 32-bit MCU. */
+    k_spinlock_key_t key = k_spin_lock(&data->report_lock);
+    int64_t remaining = data->next_report_at - k_uptime_get();
+    k_spin_unlock(&data->report_lock, key);
+    return k_work_schedule(&data->trigger_work, K_MSEC(remaining > 0 ? remaining : 0));
+}
+
 static void pmw3610_gpio_callback(const struct device *gpiob, struct gpio_callback *cb,
                                   uint32_t pins) {
     struct pixart_data *data = CONTAINER_OF(cb, struct pixart_data, irq_gpio_cb);
@@ -864,18 +919,61 @@ static void pmw3610_gpio_callback(const struct device *gpiob, struct gpio_callba
     set_interrupt(dev, false);
 
     // submit the real handler work
-    k_work_submit(&data->trigger_work);
+    schedule_motion_read(dev);
 }
 
 static void pmw3610_work_callback(struct k_work *work) {
-    struct pixart_data *data = CONTAINER_OF(work, struct pixart_data, trigger_work);
+    struct k_work_delayable *dwork = CONTAINER_OF(work, struct k_work_delayable, work);
+    struct pixart_data *data = CONTAINER_OF(dwork, struct pixart_data, trigger_work);
     const struct device *dev = data->dev;
 
+    k_spinlock_key_t key = k_spin_lock(&data->report_lock);
+    data->next_report_at = k_uptime_get() + CONFIG_PMW3610_REPORT_INTERVAL_MS;
+    k_spin_unlock(&data->report_lock, key);
     pmw3610_report_data(dev);
     /* Async initialization re-enables IRQs once recovery has completed. */
-    if (data->ready) {
-        set_interrupt(dev, true);
+    if (data->ready && set_interrupt(dev, true)) {
+        recover_sensor(dev);
     }
+}
+
+/* Runs on the same system work queue as init_work and trigger_work, so sensor
+ * accesses remain serialized. Recovery must not depend solely on motion IRQs:
+ * an IRQ that was not armed successfully would otherwise leave the ball dead.
+ */
+static void pmw3610_health_check(struct k_work *work) {
+    struct k_work_delayable *dwork = CONTAINER_OF(work, struct k_work_delayable, work);
+    struct pixart_data *data = CONTAINER_OF(dwork, struct pixart_data, health_work);
+    const struct device *dev = data->dev;
+    const struct pixart_config *config = dev->config;
+
+    if (data->ready) {
+        int err = check_sensor_configuration(dev);
+        if (!err) {
+            int active = gpio_pin_get_dt(&config->irq_gpio);
+            if (active < 0) {
+                err = active;
+            } else if (active) {
+                /* Process an already asserted motion line even if its IRQ
+                 * callback was missed. A return of zero means work is queued.
+                 */
+                err = set_interrupt(dev, false);
+                if (!err) {
+                    int ret = schedule_motion_read(dev);
+                    err = ret < 0 ? ret : 0;
+                }
+            } else {
+                err = set_interrupt(dev, true);
+            }
+        }
+        if (err) {
+            LOG_WRN("Sensor health check failed (%d); recovering", err);
+            recover_sensor(dev);
+        }
+    }
+
+    /* Let an in-progress initialization/retry finish without restarting it. */
+    k_work_reschedule(&data->health_work, K_MSEC(PMW3610_HEALTH_CHECK_INTERVAL_MS));
 }
 
 static int pmw3610_init_irq(const struct device *dev) {
@@ -925,7 +1023,7 @@ static int pmw3610_init(const struct device *dev) {
     data->sw_smart_flag = false;
 
     // init trigger handler work
-    k_work_init(&data->trigger_work, pmw3610_work_callback);
+    k_work_init_delayable(&data->trigger_work, pmw3610_work_callback);
 
     // check readiness of cs gpio pin and init it to inactive
     if (!device_is_ready(config->cs_gpio.port)) {
@@ -951,8 +1049,10 @@ static int pmw3610_init(const struct device *dev) {
     // 3. other configs like cpi, downshift time, sample time etc.
     // The sensor is ready to work (i.e., data->ready=true after the above steps are finished)
     k_work_init_delayable(&data->init_work, pmw3610_async_init);
+    k_work_init_delayable(&data->health_work, pmw3610_health_check);
 
     k_work_schedule(&data->init_work, K_MSEC(async_init_delay[data->async_init_step]));
+    k_work_schedule(&data->health_work, K_MSEC(PMW3610_HEALTH_CHECK_INTERVAL_MS));
 
     return err;
 }

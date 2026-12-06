@@ -13,6 +13,24 @@ menuconfig PMW3610
 
 if PMW3610
 
+config PMW3610_INIT_POWER_UP_DELAY_MS
+    int "Delay before initializing the sensor after power on (ms)"
+    default 200
+    range 10 5000
+    help
+      Allow the sensor power supply to settle before the first SPI access.
+
+config PMW3610_REPORT_INTERVAL_MS
+    int "Minimum interval between motion reads (ms)"
+    default 0
+    range 0 100
+    help
+      Delay handling motion interrupts until this interval has elapsed since
+      the previous read. The sensor accumulates movement while IRQs are masked.
+      This reduces input/BLE traffic without queuing individual old samples.
+      Zero preserves the sensor's native report rate. With software 125 Hz
+      averaging enabled, two reads are still required for each report.
+
 config PMW3610_SMART_ALGORITHM
   bool "Enable an algorithm of PMW3610 to enhance surface coverage"
   default y

@@ -8,3 +8,4 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: python3 drivers/pmw3610/tests/test_recovery.py
+      - run: python3 drivers/pmw3610/tests/test_startup.py
