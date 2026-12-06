@@ -120,8 +120,8 @@
 
         ARROW {
             bindings = <
-&kp ESCAPE      &kp LC(LS(TAB))     &kp PAGE_UP    &kp LC(TAB)          &trans                          &trans     &trans              &kp LC(PAGE_UP)    &trans               &trans
-&kp HOME        &kp HOME            &kp PAGE_DOWN  &kp END              &kp END  &trans      &trans     &trans     &kp LS(LEFT_ARROW)  &kp LC(PAGE_DOWN)  &kp LS(RIGHT_ARROW)  &trans
+&kp ESCAPE      &kp LC(LS(TAB))     &kp PAGE_UP    &kp LC(TAB)          &trans                          &trans     &trans              &kp LC(PAGE_UP)    &trans               &kp BACKSLASH
+&kp HOME        &kp HOME            &kp PAGE_DOWN  &kp END              &kp END  &trans      &trans     &trans     &kp LS(LEFT_ARROW)  &kp LC(PAGE_DOWN)  &kp LS(RIGHT_ARROW)  &kp LS(SEMICOLON)
 &kp LEFT_SHIFT  &kp LG(LEFT_ARROW)  &trans         &kp LG(RIGHT_ARROW)  &trans   &trans      &kp TILDE  &kp GRAVE  &trans              &trans             &trans               &trans
 &kp LCTRL       &kp LEFT_GUI        &kp LEFT_ALT   &trans               &trans   &trans      &trans     &trans                                                                 &trans
             >;
